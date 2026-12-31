@@ -64,10 +64,10 @@ public class CalculationContext {
     protected final double placeBlockCost; // protected because you should call the function instead
     public final boolean allowBreak;
     public final List<Block> allowBreakAnyway;
-    public final boolean allowParkour;
-    public final boolean allowParkourPlace;
+    public boolean allowParkour; // not final so processes like WoodsProcess can turn parkour off for their own paths
+    public boolean allowParkourPlace;
     public final boolean allowJumpAtBuildLimit;
-    public final boolean allowParkourAscend;
+    public boolean allowParkourAscend;
     public final boolean assumeWalkOnWater;
     public boolean allowFallIntoLava;
     public final int frostWalker;

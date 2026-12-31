@@ -1,0 +1,391 @@
+/*
+ * This file is part of Baritone.
+ *
+ * Baritone is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Baritone is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with Baritone.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package baritone.process;
+
+import baritone.Baritone;
+import baritone.api.pathing.goals.Goal;
+import baritone.api.pathing.goals.GoalBlock;
+import baritone.api.pathing.goals.GoalComposite;
+import baritone.api.pathing.goals.GoalTwoBlocks;
+import baritone.api.process.PathingCommand;
+import baritone.api.process.PathingCommandType;
+import baritone.api.utils.BlockOptionalMetaLookup;
+import baritone.api.utils.Rotation;
+import baritone.api.utils.RotationUtils;
+import baritone.api.utils.input.Input;
+import baritone.pathing.movement.CalculationContext;
+import baritone.pathing.movement.MovementHelper;
+import baritone.utils.BaritoneProcessHelper;
+import baritone.utils.PathingCommandContext;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.ItemTags;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.*;
+import java.util.stream.Stream;
+
+/**
+ * Cuts down whole trees, one at a time: picks the closest tree base, breaks every log of that tree from the bottom
+ * up, collects the drops and moves on to the next tree. While active, only logs are used as scaffolding blocks (so
+ * it pillars up the trunk with wood instead of dirt) and parkour is disabled.
+ */
+public final class WoodsProcess extends BaritoneProcessHelper {
+
+    /**
+     * Horizontal radius, in blocks, searched for tree bases around the player
+     */
+    private static final int SEARCH_RADIUS = 40;
+    private static final int SEARCH_DOWN = 12;
+    private static final int SEARCH_UP = 24;
+
+    /**
+     * Limits of a single tree, measured from its base, so a forest or a wooden build is not flood filled as one tree
+     */
+    private static final int TREE_MAX_HORIZONTAL = 12;
+    private static final int TREE_MAX_HEIGHT = 48;
+    private static final int TREE_MAX_LOGS = 400;
+
+    /**
+     * Adjacent natural (non player placed) leaves needed for a group of logs to count as a tree, keeps it off houses
+     */
+    private static final int MIN_NATURAL_LEAVES = 2;
+
+    private static final int PICKUP_TICKS = 200;
+    private static final int PICKUP_RADIUS = 8;
+
+    /**
+     * Ticks without breaking a log before giving up on the current tree
+     */
+    private static final int STUCK_TICKS = 600;
+
+    private volatile boolean active;
+    private BlockOptionalMetaLookup filter; // null means any log
+    private int treesWanted; // 0 means no limit
+    private int treesDone;
+
+    private BlockPos treeBase;
+    private Set<BlockPos> treeLogs; // logs of the current tree that are still standing
+    private final Set<BlockPos> blacklist = new HashSet<>();
+    private int ticksWithoutProgress;
+    private int lastLogCount;
+
+    private BlockPos pickupCenter;
+    private int pickupTicks;
+
+    public WoodsProcess(Baritone baritone) {
+        super(baritone);
+    }
+
+    /**
+     * @param trees  How many trees to cut, 0 for no limit
+     * @param filter Which log blocks count, null for any log
+     */
+    public void woods(int trees, BlockOptionalMetaLookup filter) {
+        reset();
+        this.filter = filter;
+        this.treesWanted = Math.max(0, trees);
+        this.active = true;
+    }
+
+    @Override
+    public boolean isActive() {
+        return active;
+    }
+
+    @Override
+    public void onLostControl() {
+        reset();
+    }
+
+    private void reset() {
+        active = false;
+        filter = null;
+        treesWanted = 0;
+        treesDone = 0;
+        treeBase = null;
+        treeLogs = null;
+        blacklist.clear();
+        pickupCenter = null;
+        pickupTicks = 0;
+        ticksWithoutProgress = 0;
+        lastLogCount = 0;
+    }
+
+    @Override
+    public String displayName0() {
+        return "Woods " + (filter == null ? "any log" : filter) + " (" + treesDone + (treesWanted > 0 ? "/" + treesWanted : "") + " trees)";
+    }
+
+    @Override
+    public PathingCommand onTick(boolean calcFailed, boolean isSafeToCancel) {
+        baritone.getInputOverrideHandler().clearAllKeys();
+
+        if (calcFailed) {
+            if (treeLogs != null) {
+                logDirect("Unable to reach the rest of the tree at " + treeBase.toShortString() + ", skipping it");
+                abandonTree();
+            } else {
+                pickupTicks = 0; // can't reach the drops, forget about them
+            }
+        }
+
+        if (treeLogs != null) {
+            Level world = ctx.world();
+            treeLogs.removeIf(pos -> !isTargetLog(world.getBlockState(pos)));
+            if (treeLogs.isEmpty()) {
+                finishTree();
+            } else if (treeLogs.size() < lastLogCount) {
+                lastLogCount = treeLogs.size();
+                ticksWithoutProgress = 0;
+            } else if (++ticksWithoutProgress > STUCK_TICKS) {
+                logDirect("No progress on the tree at " + treeBase.toShortString() + ", skipping it");
+                abandonTree();
+            }
+        }
+
+        if (treeLogs == null) {
+            if (pickupTicks > 0) {
+                pickupTicks--;
+                List<BlockPos> drops = dropsNear(pickupCenter);
+                if (!drops.isEmpty()) {
+                    return path(new GoalComposite(drops.stream().map(GoalBlock::new).toArray(Goal[]::new)));
+                }
+                pickupTicks = 0;
+            }
+            if (treesWanted > 0 && treesDone >= treesWanted) {
+                logDirect("Done, cut " + treesDone + " tree(s)");
+                reset();
+                return null;
+            }
+            if (!findNextTree()) {
+                logDirect("No more trees found within " + SEARCH_RADIUS + " blocks (cut " + treesDone + ")");
+                reset();
+                return null;
+            }
+        }
+
+        if (isSafeToCancel && ctx.player().onGround()) {
+            PathingCommand breaking = breakReachableLog();
+            if (breaking != null) {
+                return breaking;
+            }
+        }
+
+        // stand under a log (or with feet/head in it), so once the base is gone it pillars straight up the trunk
+        Goal goal = new GoalComposite(treeLogs.stream()
+                .flatMap(pos -> Stream.of(new GoalTwoBlocks(pos), new GoalBlock(pos.below(2))))
+                .toArray(Goal[]::new));
+        return path(goal);
+    }
+
+    private PathingCommand breakReachableLog() {
+        BlockPos feet = ctx.playerFeet();
+        Vec3 eyes = ctx.player().getEyePosition();
+        double reach = ctx.playerController().getBlockReachDistance() + 1;
+        List<BlockPos> near = new ArrayList<>();
+        for (BlockPos pos : treeLogs) {
+            if (pos.getCenter().distanceToSqr(eyes) <= reach * reach) {
+                near.add(pos);
+            }
+        }
+        // bottom up, like a player would: base first, then the trunk; logs under our feet last so we don't drop
+        near.sort(Comparator
+                .comparingInt((BlockPos pos) -> pos.getY() < feet.getY() ? 1 : 0)
+                .thenComparingInt(BlockPos::getY)
+                .thenComparingDouble(pos -> pos.getCenter().distanceToSqr(eyes)));
+        for (BlockPos pos : near) {
+            BlockState state = ctx.world().getBlockState(pos);
+            if (MovementHelper.avoidBreaking(baritone.bsi, pos.getX(), pos.getY(), pos.getZ(), state)) {
+                continue;
+            }
+            Optional<Rotation> rot = RotationUtils.reachable(ctx, pos);
+            if (rot.isPresent()) {
+                baritone.getLookBehavior().updateTarget(rot.get(), true);
+                MovementHelper.switchToBestToolFor(ctx, state);
+                if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot.get())) {
+                    baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
+                }
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
+        }
+        return null;
+    }
+
+    private PathingCommand path(Goal goal) {
+        CalculationContext context = new CalculationContext(baritone, true);
+        // climb with wood blocks (see InventoryBehavior) instead of jumping around
+        context.allowParkour = false;
+        context.allowParkourPlace = false;
+        context.allowParkourAscend = false;
+        return new PathingCommandContext(goal, PathingCommandType.REVALIDATE_GOAL_AND_PATH, context);
+    }
+
+    private void finishTree() {
+        treesDone++;
+        logDirect("Tree " + treesDone + (treesWanted > 0 ? "/" + treesWanted : "") + " done");
+        startPickup();
+    }
+
+    private void abandonTree() {
+        blacklist.add(treeBase);
+        blacklist.addAll(treeLogs);
+        startPickup();
+    }
+
+    private void startPickup() {
+        pickupCenter = treeBase;
+        pickupTicks = PICKUP_TICKS;
+        treeBase = null;
+        treeLogs = null;
+    }
+
+    private boolean findNextTree() {
+        Level world = ctx.world();
+        BlockPos feet = ctx.playerFeet();
+        List<BlockPos> bases = new ArrayList<>();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int dx = -SEARCH_RADIUS; dx <= SEARCH_RADIUS; dx++) {
+            for (int dz = -SEARCH_RADIUS; dz <= SEARCH_RADIUS; dz++) {
+                if (dx * dx + dz * dz > SEARCH_RADIUS * SEARCH_RADIUS) {
+                    continue;
+                }
+                for (int y = feet.getY() - SEARCH_DOWN; y <= feet.getY() + SEARCH_UP; y++) {
+                    pos.set(feet.getX() + dx, y, feet.getZ() + dz);
+                    if (!isTargetLog(world.getBlockState(pos))) {
+                        continue;
+                    }
+                    BlockState below = world.getBlockState(pos.below());
+                    // a base sits on the ground: not on another log, not floating (branches) and not on leaves
+                    if (below.isAir() || below.is(BlockTags.LOGS) || below.is(BlockTags.LEAVES)) {
+                        continue;
+                    }
+                    BlockPos base = pos.immutable();
+                    if (!blacklist.contains(base)) {
+                        bases.add(base);
+                    }
+                }
+            }
+        }
+        bases.sort(Comparator.comparingDouble(feet::distSqr));
+        for (BlockPos base : bases) {
+            Set<BlockPos> logs = floodTree(world, base);
+            if (logs != null) {
+                treeBase = base;
+                treeLogs = logs;
+                lastLogCount = logs.size();
+                ticksWithoutProgress = 0;
+                logDirect("Cutting the tree at " + base.toShortString() + " (" + logs.size() + " logs)");
+                return true;
+            }
+            blacklist.add(base);
+        }
+        return false;
+    }
+
+    /**
+     * @return Every log connected to the base (diagonals included), or null if it doesn't look like a natural tree
+     */
+    private Set<BlockPos> floodTree(Level world, BlockPos base) {
+        Set<BlockPos> logs = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        logs.add(base);
+        queue.add(base);
+        int naturalLeaves = 0;
+        while (!queue.isEmpty()) {
+            BlockPos current = queue.poll();
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) {
+                            continue;
+                        }
+                        BlockPos next = current.offset(dx, dy, dz);
+                        if (next.getY() < base.getY() || next.getY() > base.getY() + TREE_MAX_HEIGHT
+                                || Math.abs(next.getX() - base.getX()) > TREE_MAX_HORIZONTAL
+                                || Math.abs(next.getZ() - base.getZ()) > TREE_MAX_HORIZONTAL
+                                || logs.contains(next)) {
+                            continue;
+                        }
+                        BlockState state = world.getBlockState(next);
+                        if (isTargetLog(state)) {
+                            if (logs.size() < TREE_MAX_LOGS) {
+                                logs.add(next);
+                                queue.add(next);
+                            }
+                        } else if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) == 1 && isNaturalLeaves(state)) {
+                            naturalLeaves++;
+                        }
+                    }
+                }
+            }
+        }
+        return naturalLeaves >= MIN_NATURAL_LEAVES ? logs : null;
+    }
+
+    private List<BlockPos> dropsNear(BlockPos center) {
+        List<BlockPos> drops = new ArrayList<>();
+        if (center == null) {
+            return drops;
+        }
+        for (Entity entity : ((ClientLevel) ctx.world()).entitiesForRendering()) {
+            if (!(entity instanceof ItemEntity) || !isWantedDrop(((ItemEntity) entity).getItem())) {
+                continue;
+            }
+            BlockPos pos = entity.blockPosition();
+            int dx = pos.getX() - center.getX();
+            int dz = pos.getZ() - center.getZ();
+            if (dx * dx + dz * dz <= PICKUP_RADIUS * PICKUP_RADIUS && Math.abs(pos.getY() - center.getY()) <= 6) {
+                drops.add(pos);
+            }
+        }
+        return drops;
+    }
+
+    private boolean isTargetLog(BlockState state) {
+        return filter == null ? state.is(BlockTags.LOGS) : filter.has(state);
+    }
+
+    private static boolean isNaturalLeaves(BlockState state) {
+        if (state.is(BlockTags.LEAVES)) {
+            return state.hasProperty(LeavesBlock.PERSISTENT) && !state.getValue(LeavesBlock.PERSISTENT);
+        }
+        // crimson and warped fungi
+        return state.is(BlockTags.WART_BLOCKS) || state.is(Blocks.SHROOMLIGHT);
+    }
+
+    private static boolean isWantedDrop(ItemStack stack) {
+        return stack.is(ItemTags.LOGS) || stack.is(ItemTags.SAPLINGS) || stack.is(Items.APPLE) || stack.is(Items.STICK);
+    }
+
+    /**
+     * While woods is active these are the only blocks used to pillar and bridge, in place of acceptableThrowawayItems
+     */
+    public static boolean isScaffoldItem(ItemStack stack) {
+        return stack.is(ItemTags.LOGS);
+    }
+}

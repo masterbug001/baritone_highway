@@ -20,6 +20,7 @@ package baritone.behavior;
 import baritone.Baritone;
 import baritone.api.event.events.TickEvent;
 import baritone.api.utils.Helper;
+import baritone.process.WoodsProcess;
 import baritone.utils.ToolSet;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.Direction;
@@ -125,10 +126,25 @@ public final class InventoryBehavior extends Behavior implements Helper {
         return true;
     }
 
+    /**
+     * While #woods is running, logs replace acceptableThrowawayItems as the blocks used to pillar and bridge
+     */
+    private boolean woodsScaffolding() {
+        WoodsProcess woods = baritone.getWoodsProcess();
+        return woods != null && woods.isActive();
+    }
+
+    private boolean isGenericThrowaway(ItemStack stack) {
+        if (woodsScaffolding()) {
+            return WoodsProcess.isScaffoldItem(stack);
+        }
+        return Baritone.settings().acceptableThrowawayItems.value.contains(stack.getItem());
+    }
+
     private int firstValidThrowaway() { // TODO offhand idk
         NonNullList<ItemStack> invy = ctx.player().getInventory().items;
         for (int i = 0; i < invy.size(); i++) {
-            if (Baritone.settings().acceptableThrowawayItems.value.contains(invy.get(i).getItem())) {
+            if (isGenericThrowaway(invy.get(i))) {
                 return i;
             }
         }
@@ -159,6 +175,9 @@ public final class InventoryBehavior extends Behavior implements Helper {
     }
 
     public boolean hasGenericThrowaway() {
+        if (woodsScaffolding()) {
+            return throwaway(false, WoodsProcess::isScaffoldItem);
+        }
         for (Item item : Baritone.settings().acceptableThrowawayItems.value) {
             if (throwaway(false, stack -> item.equals(stack.getItem()))) {
                 return true;
@@ -174,6 +193,9 @@ public final class InventoryBehavior extends Behavior implements Helper {
         }
         if (maybe != null && throwaway(select, stack -> stack.getItem() instanceof BlockItem && ((BlockItem) stack.getItem()).getBlock().equals(maybe.getBlock()))) {
             return true;
+        }
+        if (woodsScaffolding()) {
+            return throwaway(select, WoodsProcess::isScaffoldItem);
         }
         for (Item item : Baritone.settings().acceptableThrowawayItems.value) {
             if (throwaway(select, stack -> item.equals(stack.getItem()))) {
