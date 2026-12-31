@@ -83,6 +83,11 @@ public final class WoodsProcess extends BaritoneProcessHelper {
      */
     private static final int STUCK_TICKS = 600;
 
+    /**
+     * Ticks allowed to take the placed scaffolding logs back down
+     */
+    private static final int CLEANUP_MAX_TICKS = 400;
+
     private volatile boolean active;
     private BlockOptionalMetaLookup filter; // null means any log
     private int treesWanted; // 0 means no limit
@@ -91,6 +96,10 @@ public final class WoodsProcess extends BaritoneProcessHelper {
     private BlockPos treeBase;
     private Set<BlockPos> treeLogs; // logs of the current tree that are still standing
     private final Set<BlockPos> blacklist = new HashSet<>();
+    private final Set<BlockPos> naturalLogs = new HashSet<>(); // logs that were already in the world when the tree started
+    private final Set<BlockPos> placedLogs = new HashSet<>(); // logs we put there ourselves while climbing
+    private boolean cleanup;
+    private int cleanupTicks;
     private int ticksWithoutProgress;
     private int lastLogCount;
 
@@ -130,6 +139,10 @@ public final class WoodsProcess extends BaritoneProcessHelper {
         treeBase = null;
         treeLogs = null;
         blacklist.clear();
+        naturalLogs.clear();
+        placedLogs.clear();
+        cleanup = false;
+        cleanupTicks = 0;
         pickupCenter = null;
         pickupTicks = 0;
         ticksWithoutProgress = 0;
@@ -154,6 +167,10 @@ public final class WoodsProcess extends BaritoneProcessHelper {
             }
         }
 
+        if (treeBase != null) {
+            trackPlacedLogs();
+        }
+
         if (treeLogs != null) {
             Level world = ctx.world();
             treeLogs.removeIf(pos -> !isTargetLog(world.getBlockState(pos)));
@@ -169,6 +186,14 @@ public final class WoodsProcess extends BaritoneProcessHelper {
         }
 
         if (treeLogs == null) {
+            if (cleanup) {
+                PathingCommand cleaning = cleanupStep(isSafeToCancel);
+                if (cleaning != null) {
+                    return cleaning;
+                }
+                cleanup = false;
+                startPickup();
+            }
             if (pickupTicks > 0) {
                 pickupTicks--;
                 List<BlockPos> drops = dropsNear(pickupCenter);
@@ -248,13 +273,101 @@ public final class WoodsProcess extends BaritoneProcessHelper {
     private void finishTree() {
         treesDone++;
         logDirect("Tree " + treesDone + (treesWanted > 0 ? "/" + treesWanted : "") + " done");
-        startPickup();
+        beginCleanup();
     }
 
     private void abandonTree() {
         blacklist.add(treeBase);
         blacklist.addAll(treeLogs);
-        startPickup();
+        beginCleanup();
+    }
+
+    private void beginCleanup() {
+        treeLogs = null;
+        cleanup = true;
+        cleanupTicks = 0;
+    }
+
+    /**
+     * Remembers every log that shows up near the player and wasn't there when the tree started: those are the
+     * scaffolding logs placed while climbing.
+     */
+    private void trackPlacedLogs() {
+        Level world = ctx.world();
+        naturalLogs.removeIf(pos -> !world.getBlockState(pos).is(BlockTags.LOGS)); // broken, a log placed there later is ours
+        placedLogs.removeIf(pos -> !world.getBlockState(pos).is(BlockTags.LOGS));
+        BlockPos feet = ctx.playerFeet();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int dy = -4; dy <= 1; dy++) {
+                    pos.set(feet.getX() + dx, feet.getY() + dy, feet.getZ() + dz);
+                    if (world.getBlockState(pos).is(BlockTags.LOGS) && !naturalLogs.contains(pos)) {
+                        placedLogs.add(pos.immutable());
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Breaks the scaffolding logs from the top down. When standing on top this digs the block under the feet and drops
+     * one block onto the next one, instead of jumping off the pillar.
+     *
+     * @return the command to run this tick, or null when there is nothing left to take down
+     */
+    private PathingCommand cleanupStep(boolean isSafeToCancel) {
+        Level world = ctx.world();
+        placedLogs.removeIf(pos -> !world.getBlockState(pos).is(BlockTags.LOGS));
+        if (placedLogs.isEmpty() || ++cleanupTicks > CLEANUP_MAX_TICKS) {
+            placedLogs.clear();
+            return null;
+        }
+        if (!isSafeToCancel || !ctx.player().onGround()) {
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE); // wait for the landing
+        }
+        Vec3 eyes = ctx.player().getEyePosition();
+        double reach = ctx.playerController().getBlockReachDistance() + 1;
+        List<BlockPos> candidates = new ArrayList<>();
+        for (BlockPos pos : placedLogs) {
+            if (pos.getCenter().distanceToSqr(eyes) <= reach * reach) {
+                candidates.add(pos);
+            }
+        }
+        candidates.sort(Comparator
+                .comparingInt((BlockPos pos) -> -pos.getY())
+                .thenComparingDouble(pos -> pos.getCenter().distanceToSqr(eyes)));
+        for (BlockPos pos : candidates) {
+            Optional<Rotation> rot = RotationUtils.reachable(ctx, pos);
+            if (rot.isPresent()) {
+                baritone.getLookBehavior().updateTarget(rot.get(), true);
+                MovementHelper.switchToBestToolFor(ctx, world.getBlockState(pos));
+                if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot.get())) {
+                    baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
+                }
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
+        }
+        // whatever is left is out of reach, leave it
+        placedLogs.clear();
+        return null;
+    }
+
+    private void snapshotNaturalLogs(Level world, BlockPos base) {
+        naturalLogs.clear();
+        placedLogs.clear();
+        int r = TREE_MAX_HORIZONTAL + 3;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int x = base.getX() - r; x <= base.getX() + r; x++) {
+            for (int z = base.getZ() - r; z <= base.getZ() + r; z++) {
+                for (int y = base.getY() - 1; y <= base.getY() + TREE_MAX_HEIGHT + 2; y++) {
+                    pos.set(x, y, z);
+                    if (world.getBlockState(pos).is(BlockTags.LOGS)) {
+                        naturalLogs.add(pos.immutable());
+                    }
+                }
+            }
+        }
     }
 
     private void startPickup() {
@@ -262,6 +375,8 @@ public final class WoodsProcess extends BaritoneProcessHelper {
         pickupTicks = PICKUP_TICKS;
         treeBase = null;
         treeLogs = null;
+        naturalLogs.clear();
+        placedLogs.clear();
     }
 
     private boolean findNextTree() {
@@ -299,6 +414,7 @@ public final class WoodsProcess extends BaritoneProcessHelper {
                 treeLogs = logs;
                 lastLogCount = logs.size();
                 ticksWithoutProgress = 0;
+                snapshotNaturalLogs(world, base);
                 logDirect("Cutting the tree at " + base.toShortString() + " (" + logs.size() + " logs)");
                 return true;
             }

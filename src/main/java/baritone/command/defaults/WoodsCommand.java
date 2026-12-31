@@ -39,6 +39,11 @@ public class WoodsCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
+        if (!Baritone.settings().allowPlace.value) {
+            logDirect("Woods needs allowPlace to climb trees with logs, but allowPlace is false. Not starting.");
+            logDirect("Turn it on with: " + Baritone.settings().prefix.value + "set allowPlace true");
+            return;
+        }
         int trees = args.getAsOrDefault(Integer.class, 0);
         List<BlockOptionalMeta> boms = new ArrayList<>();
         while (args.hasAny()) {
