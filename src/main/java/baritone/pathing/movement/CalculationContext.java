@@ -59,7 +59,7 @@ public class CalculationContext {
     public final BlockStateInterface bsi;
     public final ToolSet toolSet;
     public final boolean hasWaterBucket;
-    public final boolean hasThrowaway;
+    public boolean hasThrowaway; // not final so WoodsProcess can stop the pathfinder from planning placements
     public final boolean canSprint;
     protected final double placeBlockCost; // protected because you should call the function instead
     public final boolean allowBreak;

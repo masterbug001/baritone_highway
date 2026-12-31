@@ -39,11 +39,6 @@ public class WoodsCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        if (!Baritone.settings().allowPlace.value) {
-            logDirect("Woods needs allowPlace to climb trees with logs, but allowPlace is false. Not starting.");
-            logDirect("Turn it on with: " + Baritone.settings().prefix.value + "set allowPlace true");
-            return;
-        }
         int trees = args.getAsOrDefault(Integer.class, 0);
         List<BlockOptionalMeta> boms = new ArrayList<>();
         while (args.hasAny()) {
@@ -78,7 +73,9 @@ public class WoodsCommand extends Command {
                 "",
                 "Any log type counts by default (oak, spruce, birch, jungle, acacia, dark oak, mangrove, cherry,",
                 "pale oak, crimson and warped stems). Only natural trees are cut (they need non player placed leaves).",
-                "To reach high logs it pillars up with logs from your inventory instead of dirt, and never parkours.",
+                "To reach high logs it pillar jumps with logs from your hotbar (holds right click while jumping) instead of dirt.",
+                "It never parkours and doesn't need allowPlace. It picks the best tool (axe) by itself, ignoring autoTool.",
+                "When a tree is done it breaks the logs it placed, top down, so it doesn't have to jump off.",
                 "",
                 "Usage:",
                 "> woods - cut every tree nearby, any log type.",

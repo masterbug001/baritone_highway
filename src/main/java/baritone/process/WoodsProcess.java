@@ -21,7 +21,7 @@ import baritone.Baritone;
 import baritone.api.pathing.goals.Goal;
 import baritone.api.pathing.goals.GoalBlock;
 import baritone.api.pathing.goals.GoalComposite;
-import baritone.api.pathing.goals.GoalTwoBlocks;
+import baritone.api.pathing.goals.GoalNear;
 import baritone.api.process.PathingCommand;
 import baritone.api.process.PathingCommandType;
 import baritone.api.utils.BlockOptionalMetaLookup;
@@ -32,6 +32,7 @@ import baritone.pathing.movement.CalculationContext;
 import baritone.pathing.movement.MovementHelper;
 import baritone.utils.BaritoneProcessHelper;
 import baritone.utils.PathingCommandContext;
+import baritone.utils.ToolSet;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
@@ -47,7 +48,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
-import java.util.stream.Stream;
 
 /**
  * Cuts down whole trees, one at a time: picks the closest tree base, breaks every log of that tree from the bottom
@@ -100,6 +100,9 @@ public final class WoodsProcess extends BaritoneProcessHelper {
     private final Set<BlockPos> placedLogs = new HashSet<>(); // logs we put there ourselves while climbing
     private boolean cleanup;
     private int cleanupTicks;
+    private BlockPos pillarSpot; // the air block we are jumping over to fill with a log
+    private int noScaffoldTicks;
+    private int lastPlacedCount;
     private int ticksWithoutProgress;
     private int lastLogCount;
 
@@ -143,6 +146,9 @@ public final class WoodsProcess extends BaritoneProcessHelper {
         placedLogs.clear();
         cleanup = false;
         cleanupTicks = 0;
+        pillarSpot = null;
+        noScaffoldTicks = 0;
+        lastPlacedCount = 0;
         pickupCenter = null;
         pickupTicks = 0;
         ticksWithoutProgress = 0;
@@ -176,8 +182,9 @@ public final class WoodsProcess extends BaritoneProcessHelper {
             treeLogs.removeIf(pos -> !isTargetLog(world.getBlockState(pos)));
             if (treeLogs.isEmpty()) {
                 finishTree();
-            } else if (treeLogs.size() < lastLogCount) {
+            } else if (treeLogs.size() < lastLogCount || placedLogs.size() > lastPlacedCount) {
                 lastLogCount = treeLogs.size();
+                lastPlacedCount = placedLogs.size();
                 ticksWithoutProgress = 0;
             } else if (++ticksWithoutProgress > STUCK_TICKS) {
                 logDirect("No progress on the tree at " + treeBase.toShortString() + ", skipping it");
@@ -221,11 +228,120 @@ public final class WoodsProcess extends BaritoneProcessHelper {
             }
         }
 
-        // stand under a log (or with feet/head in it), so once the base is gone it pillars straight up the trunk
-        Goal goal = new GoalComposite(treeLogs.stream()
-                .flatMap(pos -> Stream.of(new GoalTwoBlocks(pos), new GoalBlock(pos.below(2))))
-                .toArray(Goal[]::new));
-        return path(goal);
+        // nothing in reach: if the closest log is high above us and close by, climb up to it with our own logs
+        BlockPos nearest = nearestLog();
+        if (nearest != null && needsPillar(nearest)) {
+            PathingCommand climbing = pillarStep();
+            if (climbing != null) {
+                return climbing;
+            }
+            if (treeLogs == null) { // pillarStep gave up on the tree
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
+        }
+
+        // otherwise walk to the tree: next to the closest log when it is low, else next to the base
+        BlockPos approach = nearest != null && nearest.getY() <= ctx.playerFeet().getY() + 2 ? nearest : treeBase;
+        return path(new GoalNear(approach, 2));
+    }
+
+    private BlockPos nearestLog() {
+        Vec3 eyes = ctx.player().getEyePosition();
+        return treeLogs.stream().min(Comparator.comparingDouble(pos -> pos.getCenter().distanceToSqr(eyes))).orElse(null);
+    }
+
+    private boolean needsPillar(BlockPos log) {
+        BlockPos feet = ctx.playerFeet();
+        int dx = log.getX() - feet.getX();
+        int dz = log.getZ() - feet.getZ();
+        Vec3 eyes = ctx.player().getEyePosition();
+        double reach = ctx.playerController().getBlockReachDistance();
+        return dx * dx + dz * dz <= 12
+                && log.getY() > feet.getY()
+                && log.getCenter().distanceToSqr(eyes) > reach * reach;
+    }
+
+    /**
+     * Our own pillar jumping: look straight down, jump, and once above the block we stood in hold right click until
+     * a log is placed there. Doesn't depend on allowPlace nor on the pathfinder.
+     */
+    private PathingCommand pillarStep() {
+        Level world = ctx.world();
+        BlockPos feet = ctx.playerFeet();
+
+        if (!hasScaffoldLog()) {
+            // the logs we just cut may still be on the ground, give the pickup a moment
+            if (++noScaffoldTicks > 100) {
+                logDirect("No logs in the hotbar to climb with, skipping the tree at " + treeBase.toShortString());
+                abandonTree();
+                return null;
+            }
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        noScaffoldTicks = 0;
+
+        baritone.getLookBehavior().updateTarget(new Rotation(ctx.player().getYRot(), 90), true);
+
+        if (ctx.player().onGround()) {
+            if (pillarSpot == null || world.getBlockState(pillarSpot).is(BlockTags.LOGS)) {
+                pillarSpot = feet;
+            }
+            // leaves or anything else above the head stop the jump, clear it first
+            for (int up = 1; up <= 2; up++) {
+                BlockPos above = feet.above(up);
+                BlockState state = world.getBlockState(above);
+                if (!state.getCollisionShape(world, above).isEmpty()) {
+                    if (MovementHelper.avoidBreaking(baritone.bsi, above.getX(), above.getY(), above.getZ(), state)) {
+                        logDirect("Something unbreakable is blocking the climb, skipping the tree at " + treeBase.toShortString());
+                        abandonTree();
+                        return null;
+                    }
+                    PathingCommand breaking = breakBlock(above);
+                    if (breaking != null) {
+                        return breaking;
+                    }
+                }
+            }
+            baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+
+        // in the air: as soon as we are over the block we stood in, keep right clicking until it is filled
+        if (pillarSpot != null && ctx.player().position().y > pillarSpot.getY() + 1.0
+                && world.getBlockState(pillarSpot).canBeReplaced()) {
+            hasScaffoldLogSelected();
+            baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_RIGHT, true);
+        }
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    }
+
+    private boolean hasScaffoldLog() {
+        return baritone.getInventoryBehavior().throwaway(false, WoodsProcess::isScaffoldItem);
+    }
+
+    private void hasScaffoldLogSelected() {
+        baritone.getInventoryBehavior().throwaway(true, WoodsProcess::isScaffoldItem);
+    }
+
+    /**
+     * Picks the best tool for the block ourselves, so it works whatever autoTool / assumeExternalAutoTool are set to
+     */
+    private void selectBestToolFor(BlockState state) {
+        ctx.player().getInventory().selected = new ToolSet(ctx.player()).getBestSlot(state.getBlock(), false);
+    }
+
+    private PathingCommand breakBlock(BlockPos pos) {
+        BlockState state = ctx.world().getBlockState(pos);
+        Optional<Rotation> rot = RotationUtils.reachable(ctx, pos);
+        if (!rot.isPresent()) {
+            return null;
+        }
+        baritone.getLookBehavior().updateTarget(rot.get(), true);
+        selectBestToolFor(state);
+        if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot.get())) {
+            baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
+        }
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
     private PathingCommand breakReachableLog() {
@@ -248,14 +364,9 @@ public final class WoodsProcess extends BaritoneProcessHelper {
             if (MovementHelper.avoidBreaking(baritone.bsi, pos.getX(), pos.getY(), pos.getZ(), state)) {
                 continue;
             }
-            Optional<Rotation> rot = RotationUtils.reachable(ctx, pos);
-            if (rot.isPresent()) {
-                baritone.getLookBehavior().updateTarget(rot.get(), true);
-                MovementHelper.switchToBestToolFor(ctx, state);
-                if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot.get())) {
-                    baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
-                }
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            PathingCommand breaking = breakBlock(pos);
+            if (breaking != null) {
+                return breaking;
             }
         }
         return null;
@@ -263,7 +374,8 @@ public final class WoodsProcess extends BaritoneProcessHelper {
 
     private PathingCommand path(Goal goal) {
         CalculationContext context = new CalculationContext(baritone, true);
-        // climb with wood blocks (see InventoryBehavior) instead of jumping around
+        // the pathfinder only walks; climbing is done by pillarStep, so it must never plan placing or parkour
+        context.hasThrowaway = false;
         context.allowParkour = false;
         context.allowParkourPlace = false;
         context.allowParkourAscend = false;
@@ -338,14 +450,9 @@ public final class WoodsProcess extends BaritoneProcessHelper {
                 .comparingInt((BlockPos pos) -> -pos.getY())
                 .thenComparingDouble(pos -> pos.getCenter().distanceToSqr(eyes)));
         for (BlockPos pos : candidates) {
-            Optional<Rotation> rot = RotationUtils.reachable(ctx, pos);
-            if (rot.isPresent()) {
-                baritone.getLookBehavior().updateTarget(rot.get(), true);
-                MovementHelper.switchToBestToolFor(ctx, world.getBlockState(pos));
-                if (ctx.isLookingAt(pos) || ctx.playerRotations().isReallyCloseTo(rot.get())) {
-                    baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
-                }
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            PathingCommand breaking = breakBlock(pos);
+            if (breaking != null) {
+                return breaking;
             }
         }
         // whatever is left is out of reach, leave it
